@@ -4,8 +4,10 @@ from fastapi import Depends, FastAPI
 from supabase_auth import User
 
 from auth import get_current_user
+from orders import router as orders_router
 
 app: FastAPI = FastAPI(title="Automated Orders API")
+app.include_router(orders_router)
 
 
 @app.get("/health")

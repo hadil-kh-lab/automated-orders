@@ -6,8 +6,10 @@ Automated Orders is a proof of concept for processing purchase orders, built wit
 
 - Supabase login, the protected dashboard, and local sign-out work.
 - FastAPI authentication works; public `GET /health` returns `{"status": "ok"}`.
+- The `orders` and `order_items` tables exist, and protected `GET /orders` works.
+- The dashboard displays orders in a table, or **No orders yet.** when the list is empty.
 
-SvelteKit handles login and verifies the user with Supabase. Its dashboard server load forwards the user's access token to FastAPI `GET /me` as a Bearer token. FastAPI validates it with Supabase and returns the verified user's id and email. The dashboard checks that the ids match and displays the backend-provided email.
+SvelteKit handles login and verifies the user with Supabase. Its dashboard server load forwards the user's access token to FastAPI `GET /me` as a Bearer token. FastAPI validates it with Supabase and returns the verified user's id and email. The dashboard checks that the ids match, displays the backend-provided email, and calls `GET /orders` with the same token to load orders.
 
 ## Tools tested
 
@@ -48,6 +50,12 @@ SUPABASE_PUBLISHABLE_KEY=<SUPABASE_PUBLISHABLE_KEY>
 - `BACKEND_API_URL`: the FastAPI base URL, without a trailing slash. It is private to the SvelteKit server; `PUBLIC_` variables are browser-visible.
 
 Keep real keys, passwords, and tokens out of committed files. Restart the servers after changing their environment settings.
+
+### Database setup
+
+For a new database, open the same Supabase project's **SQL Editor**, paste the full contents of [supabase/migrations/20261202000100_create_orders.sql](supabase/migrations/20261202000100_create_orders.sql), and run it **once**. It creates `public.orders` and `public.order_items`, their constraints and indexes, and the access grants and row-level security policies.
+
+This is a single-company application: all signed-in employees share read and update access to orders and items. Accounts are created or invited by an administrator; public signup and anonymous sign-in must be disabled in Supabase Auth. The `created_by` field records who submitted the document.
 
 ### Confirmed test user
 
@@ -97,25 +105,28 @@ npm run check
 | Route | Behavior |
 | --- | --- |
 | Frontend `/login` | Employee email/password sign-in. |
-| Frontend `/dashboard` | Requires authentication, calls FastAPI `/me`, and offers sign-out. |
+| Frontend `/dashboard` | Requires authentication, calls FastAPI `/me` and `/orders`, displays orders, and offers sign-out. |
 | FastAPI `GET /health` | Public; returns `{"status": "ok"}`. |
 | FastAPI `GET /me` | Requires `Authorization: Bearer <ACCESS_TOKEN>`; returns only the verified id and email. |
+| FastAPI `GET /orders` | Requires a Bearer token; returns shared order summaries, newest first, or `[]`. |
 
 Opening [FastAPI `/me`](http://127.0.0.1:8000/me) directly in a browser without a Bearer token returns **401 Unauthorized**, which is expected. The frontend login cookie alone does not authenticate a direct FastAPI request.
 
 ## Manual checks
 
+The manual empty-list dashboard check passed: authenticated `GET /orders` returned `[]`, and the dashboard displayed **No orders yet.**
+
 1. Open `/login` at the frontend address and sign in with the confirmed test user. Expect a redirect to `/dashboard`.
-2. Confirm the dashboard shows **Signed in as** with the user's email. Check the FastAPI terminal for `GET /me` returning `200 OK`; this call runs on the SvelteKit server.
+2. Confirm the dashboard shows **Signed in as** with the user's email and an orders table or **No orders yet.** Check the FastAPI terminal for `GET /me` and `GET /orders` returning `200 OK`; these calls run on the SvelteKit server.
 3. Click **Sign out**. Expect a redirect to `/login`.
 4. Open `/dashboard` again while signed out. Expect a redirect to `/login`.
 
 ## Future work
 
-- Order processing from pasted emails and uploaded PDFs.
+- Order creation and processing from pasted email text.
 - LLM extraction and validation of order information.
-- Custom order tables and database integration for orders.
-- Dashboard order statuses and metrics.
+- PDF upload and input processing.
+- Dashboard KPI metrics.
 
 The LLM provider and deployment approach are still to be selected.
 
