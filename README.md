@@ -36,7 +36,10 @@ You need **Python 3.12**, **Node.js 26**, and a **Supabase project**. Email and 
 
 ### 1. Set up Supabase
 
-Run the SQL files in [supabase/migrations](supabase/migrations/) in filename order, skipping any already applied. In [Supabase Auth settings](https://supabase.com/docs/guides/auth/general-configuration), turn off **Allow new users to sign up** and **Allow anonymous sign-ins**. Under **Authentication → Users**, create a test user with an email and password and confirm their email.
+1. In the [Supabase Dashboard](https://supabase.com/dashboard), create new project.
+2. In your new project, go to **Authentication → Sign In / Providers**. Under **User Signups**, turn off **Allow new users to sign up** and **Allow anonymous sign-ins**, then click **Save changes**.
+3. Go to **Authentication → Users → Add user → Create new user**. Enter an email address and password. Email need to be verified.
+4. Open **SQL Editor → New query**. For each file in [supabase/migrations](supabase/migrations/) run the migration script in order.
 
 ### 2. Configure environment variables
 
