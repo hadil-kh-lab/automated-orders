@@ -2,7 +2,7 @@ import { createServerClient } from '@supabase/ssr';
 import { PUBLIC_SUPABASE_URL, PUBLIC_SUPABASE_PUBLISHABLE_KEY } from '$app/env/public';
 import type { Handle } from '@sveltejs/kit/hooks';
 
-export const handle: Handle = ({ event, resolve }) => {
+export const handle: Handle = async ({ event, resolve }) => {
 	event.locals.supabase = createServerClient(
 		PUBLIC_SUPABASE_URL,
 		PUBLIC_SUPABASE_PUBLISHABLE_KEY,
@@ -20,6 +20,8 @@ export const handle: Handle = ({ event, resolve }) => {
 			}
 		}
 	);
+
+	await event.locals.supabase.auth.getSession();
 
 	return resolve(event);
 };

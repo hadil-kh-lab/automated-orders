@@ -12,8 +12,25 @@ type OrderSummary = {
 	created_at: string;
 };
 
+type IngestionResult = {
+	id: string;
+	status: 'completed' | 'needs_review';
+	review_reasons: string[];
+};
+
 const unavailableMessage = 'Dashboard is temporarily unavailable. Please try again later.';
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isIngestionResult(value: unknown): value is IngestionResult {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+	const result = value as Record<string, unknown>;
+	return (
+		typeof result.id === 'string' && uuidPattern.test(result.id) &&
+		(result.status === 'completed' || result.status === 'needs_review') &&
+		Array.isArray(result.review_reasons) &&
+		result.review_reasons.every((reason: unknown) => typeof reason === 'string' && reason.trim().length > 0)
+	);
+}
 
 function isOrderSummary(value: unknown): value is OrderSummary {
 	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -134,6 +151,157 @@ export const load: PageServerLoad = async ({ locals, fetch }) => {
 };
 
 export const actions = {
+	ingest: async ({ request, locals, fetch }) => {
+		let sourceText = '';
+		const reject = (status: number, message: string) => fail(status, {
+			action: 'ingest' as const,
+			success: false as const,
+			message,
+			source_text: sourceText
+		});
+
+		try {
+			const value = (await request.formData()).get('source_text');
+			if (typeof value === 'string') sourceText = value;
+		} catch {
+			return reject(422, 'Enter the email text and try again.');
+		}
+
+		let accessToken: string | undefined;
+		try {
+			const { data: { user }, error } = await locals.supabase.auth.getUser();
+			if (!error && user) {
+				const { data: { session }, error: sessionError } = await locals.supabase.auth.getSession();
+				if (!sessionError) accessToken = session?.access_token;
+			}
+		} catch {
+			return reject(503, 'Sign-in verification is temporarily unavailable. Please try again.');
+		}
+
+		if (!accessToken) {
+			redirect(303, '/login');
+		}
+
+		if (!sourceText.trim() || sourceText.length > 20_000) {
+			return reject(422, 'Enter non-blank email text of at most 20,000 characters.');
+		}
+
+		const message = 'Order processing is temporarily unavailable. Please try again later.';
+		let response: Response | undefined;
+		try {
+			response = await fetch(`${BACKEND_API_URL}/orders`, {
+				method: 'POST',
+				headers: {
+					Authorization: `Bearer ${accessToken}`,
+					'Content-Type': 'application/json'
+				},
+				body: JSON.stringify({ source_text: sourceText }),
+				cache: 'no-store',
+				signal: AbortSignal.timeout(60_000)
+			});
+		} catch {
+			response = undefined;
+		}
+
+		if (!response) return reject(503, message);
+		if (response.status === 401) redirect(303, '/login');
+		if (response.status === 400 || response.status === 422) {
+			return reject(422, 'Unable to process this text as an order. Check the purchase-order details and try again.');
+		}
+		if (response.status !== 201) return reject(503, message);
+
+		let result: unknown;
+		try {
+			result = await response.json();
+		} catch {
+			result = undefined;
+		}
+
+		if (!isIngestionResult(result)) {
+			return reject(503, message);
+		}
+
+		return {
+			action: 'ingest' as const,
+			success: true as const,
+			message: result.status === 'completed' ? 'Order processed and saved.' : 'Order saved and needs review.',
+			review_reasons: result.review_reasons
+		};
+	},
+	ingestPdf: async ({ request, locals, fetch }) => {
+		const reject = (status: number, message: string) => fail(status, {
+			action: 'ingestPdf' as const,
+			success: false as const,
+			message
+		});
+
+		let accessToken: string | undefined;
+		try {
+			const { data: { user }, error } = await locals.supabase.auth.getUser();
+			if (!error && user) {
+				const { data: { session }, error: sessionError } = await locals.supabase.auth.getSession();
+				if (!sessionError) accessToken = session?.access_token;
+			}
+		} catch {
+			return reject(503, 'Sign-in verification is temporarily unavailable. Please try again.');
+		}
+
+		if (!accessToken) redirect(303, '/login');
+
+		let file: FormDataEntryValue | null;
+		try {
+			file = (await request.formData()).get('file');
+		} catch {
+			return reject(422, 'Choose a PDF file and try again.');
+		}
+
+		if (!(file instanceof File) || file.size === 0) {
+			return reject(422, 'Choose a non-empty PDF file.');
+		}
+		if (file.size > 5 * 1024 * 1024) {
+			return reject(413, 'The PDF file must not exceed 5 MiB.');
+		}
+
+		const body = new FormData();
+		body.set('file', file, file.name);
+		const message = 'PDF processing is temporarily unavailable. Please try again later.';
+		let response: Response | undefined;
+		try {
+			response = await fetch(`${BACKEND_API_URL}/orders/pdf`, {
+				method: 'POST',
+				headers: { Authorization: `Bearer ${accessToken}` },
+				body,
+				cache: 'no-store',
+				signal: AbortSignal.timeout(60_000)
+			});
+		} catch {
+			response = undefined;
+		}
+
+		if (!response) return reject(503, message);
+		if (response.status === 401) redirect(303, '/login');
+		if (response.status === 413) return reject(413, 'The PDF file must not exceed 5 MiB.');
+		if (response.status === 422) {
+			return reject(422, 'Unable to process this PDF as an order. Use an unencrypted, text-based PDF with at most 10 readable pages and 20,000 text characters. Scanned pages need OCR.');
+		}
+		if (response.status !== 201) return reject(503, message);
+
+		let result: unknown;
+		try {
+			result = await response.json();
+		} catch {
+			result = undefined;
+		}
+
+		if (!isIngestionResult(result)) return reject(503, message);
+
+		return {
+			action: 'ingestPdf' as const,
+			success: true as const,
+			message: result.status === 'completed' ? 'Order processed and saved from PDF.' : 'Order saved from PDF and needs review.',
+			review_reasons: result.review_reasons
+		};
+	},
 	signout: async ({ locals }) => {
 		try {
 			const { error } = await locals.supabase.auth.signOut({ scope: 'local' });
