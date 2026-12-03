@@ -1,7 +1,40 @@
 <script lang="ts">
+	import { enhance, type SubmitFunction } from '$app/forms';
+	import { untrack } from 'svelte';
 	import type { PageProps } from './$types';
 
 	let { data, form }: PageProps = $props();
+	let sourceText = $state(untrack(() => form && 'source_text' in form ? form.source_text : ''));
+	let processing = $state<'email' | 'pdf' | null>(null);
+	let submissionError = $state('');
+
+	const enhanceIngestion = (kind: 'email' | 'pdf'): SubmitFunction => ({ cancel }) => {
+		if (processing) {
+			cancel();
+			return;
+		}
+		processing = kind;
+		submissionError = '';
+		form = null;
+
+		return async ({ result, update }) => {
+			const succeeded = result.type === 'success' && result.data?.success === true;
+			try {
+				if (result.type === 'error') {
+					submissionError = 'Unable to submit the order. Please try again.';
+					return;
+				}
+				if (succeeded && kind === 'email') sourceText = '';
+				await update({ reset: succeeded && kind === 'pdf', refreshAll: succeeded });
+			} catch {
+				submissionError = succeeded
+					? 'Order saved, but the dashboard could not refresh. Reload the page.'
+					: 'Unable to submit the order. Please try again.';
+			} finally {
+				processing = null;
+			}
+		};
+	};
 
 	const dateTimeFormatter = new Intl.DateTimeFormat('en-GB', {
 		dateStyle: 'medium',
@@ -18,12 +51,82 @@
 	<section aria-labelledby="dashboard-heading">
 		<h1 id="dashboard-heading">Dashboard</h1>
 		<p>Signed in as {data.email}</p>
-		{#if form?.message}
+		{#if form && 'success' in form && form.success}
+			<div class="feedback" role="status">
+				<p>{form.message}</p>
+				{#if form.review_reasons.length > 0}
+					<p>Review needed:</p>
+					<ul>
+						{#each form.review_reasons as reason}
+						<li>{reason}</li>
+						{/each}
+					</ul>
+				{/if}
+			</div>
+		{:else if form?.message}
 			<p role="alert">{form.message}</p>
 		{/if}
 		<form method="POST" action="?/signout">
 			<button type="submit">Sign out</button>
 		</form>
+
+		<h2 id="submission-heading">Submit email</h2>
+		<form
+			class="ingestion-form"
+			method="POST"
+			action="?/ingest"
+			use:enhance={enhanceIngestion('email')}
+			aria-labelledby="submission-heading"
+			aria-busy={processing === 'email'}
+		>
+			<label for="source-text">Email text</label>
+			<p id="source-help">Paste a purchase-order email, up to 20,000 characters.</p>
+			<textarea
+				id="source-text"
+				name="source_text"
+				bind:value={sourceText}
+				rows="10"
+				maxlength="20000"
+				required
+				readonly={processing !== null}
+				aria-describedby="source-help"
+			></textarea>
+			<button type="submit" disabled={processing !== null}>
+				{processing === 'email' ? 'Processing...' : 'Process order'}
+			</button>
+		</form>
+
+		<h2 id="pdf-submission-heading">Upload PDF</h2>
+		<form
+			class="ingestion-form"
+			method="POST"
+			enctype="multipart/form-data"
+			action="?/ingestPdf"
+			use:enhance={enhanceIngestion('pdf')}
+			aria-labelledby="pdf-submission-heading"
+			aria-busy={processing === 'pdf'}
+		>
+			<label for="pdf-file">PDF document</label>
+			<p id="pdf-help">Text-based PDFs only. Maximum 5 MiB and 10 pages. Scanned PDFs need OCR.</p>
+			<input
+				id="pdf-file"
+				type="file"
+				name="file"
+				accept=".pdf,application/pdf"
+				required
+				disabled={processing !== null}
+				aria-describedby="pdf-help"
+			/>
+			<button type="submit" disabled={processing !== null}>
+				{processing === 'pdf' ? 'Processing...' : 'Process PDF'}
+			</button>
+		</form>
+		{#if processing}
+			<p class="feedback" role="status">{processing === 'pdf' ? 'Processing PDF...' : 'Processing email...'}</p>
+		{/if}
+		{#if submissionError}
+			<p role="alert">{submissionError}</p>
+		{/if}
 
 		<h2 id="orders-heading">Orders</h2>
 		{#if data.orders.length === 0}
@@ -147,8 +250,48 @@
 	}
 
 	p[role='alert'],
+	.feedback,
 	form {
 		margin-top: 1.25rem;
+	}
+
+	.ingestion-form {
+		display: grid;
+		gap: 0.75rem;
+		justify-items: start;
+	}
+
+	label {
+		font-weight: 600;
+	}
+
+	#source-help,
+	#pdf-help {
+		color: #4b5563;
+		font-size: 0.875rem;
+	}
+
+	input[type='file'] {
+		box-sizing: border-box;
+		width: 100%;
+		min-width: 0;
+		padding: 0.75rem;
+		border: 1px solid #6b7280;
+		border-radius: 0.375rem;
+		font: inherit;
+	}
+
+	textarea {
+		box-sizing: border-box;
+		width: 100%;
+		min-width: 0;
+		padding: 0.75rem;
+		border: 1px solid #6b7280;
+		border-radius: 0.375rem;
+		background: #fff;
+		color: #111827;
+		font: inherit;
+		resize: vertical;
 	}
 
 	button {
@@ -163,11 +306,18 @@
 		cursor: pointer;
 	}
 
-	button:hover {
+	button:hover:not(:disabled) {
 		background: #1e40af;
 	}
 
+	button:disabled {
+		opacity: 0.65;
+		cursor: wait;
+	}
+
 	button:focus-visible,
+	input:focus-visible,
+	textarea:focus-visible,
 	.table-container:focus-visible {
 		outline: 3px solid #1d4ed8;
 		outline-offset: 3px;

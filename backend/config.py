@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,6 +13,8 @@ class Settings(BaseSettings):
 
     supabase_url: str = Field(min_length=1)
     supabase_publishable_key: str = Field(min_length=1)
+    openai_api_key: SecretStr = Field(min_length=1)
+    openai_model: str = "gpt-6-luna"
 
 
 settings = Settings()
