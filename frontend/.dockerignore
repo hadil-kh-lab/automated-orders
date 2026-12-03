@@ -1,0 +1,18 @@
+# Local configuration and secrets
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Install dependencies and generate build artifacts inside Docker
+node_modules/
+**/node_modules/
+.svelte-kit/
+build/
+dist/
+
+# Local development files
+.git/
+.DS_Store
+**/*.log
+**/*.log.*

@@ -1,48 +1,86 @@
 <script lang="ts">
 	import { enhance, type SubmitFunction } from '$app/forms';
+	import { goto } from '$app/navigation';
+	import { navigating } from '$app/state';
 	import { untrack } from 'svelte';
-	import Brand from '#lib/Brand.svelte';
+	import { rangeError, type DashboardPeriod } from '#lib/dashboard-period.ts';
+	import WorkspaceHeader from '#lib/WorkspaceHeader.svelte';
 	import OrderTrend from '#lib/OrderTrend.svelte';
 	import type { PageProps } from './$types';
 
 	let { data, form }: PageProps = $props();
-	let sourceText = $state(untrack(() => form && 'source_text' in form ? form.source_text : ''));
-	type SubmissionKind = 'email' | 'pdf' | 'demo';
-	let processing = $state<SubmissionKind | null>(null);
-	let submissionError = $state('');
-	let lastSubmission = $state<SubmissionKind | null>(null);
-	const intakeFeedback = $derived(submissionError
-		? lastSubmission === 'email' || lastSubmission === 'pdf'
-		: form && 'action' in form && (form.action === 'ingest' || form.action === 'ingestPdf'));
-
-	const enhanceIngestion = (kind: SubmissionKind): SubmitFunction => ({ cancel }) => {
-		if (processing) {
-			cancel();
-			return;
+	let selectedPeriod = $state<DashboardPeriod>(untrack(() => data.period.period));
+	let rangeStart = $state(untrack(() => data.period.start));
+	let rangeEnd = $state(untrack(() => data.period.end));
+	let periodError = $state('');
+	const periods: { value: DashboardPeriod; label: string }[] = [
+		{ value: '7d', label: '7 days' }, { value: '30d', label: '30 days' },
+		{ value: '1y', label: '1 year' }, { value: 'custom', label: 'Custom range' }
+	];
+	$effect(() => {
+		selectedPeriod = data.period.period;
+		rangeStart = data.period.start;
+		rangeEnd = data.period.end;
+	});
+	async function changePeriod(period: DashboardPeriod) {
+		periodError = period === 'custom' ? rangeError(rangeStart, rangeEnd, data.period.today) : '';
+		if (periodError) return;
+		const query = new URLSearchParams({ period });
+		if (period === 'custom') {
+			query.set('start', rangeStart);
+			query.set('end', rangeEnd);
 		}
-		processing = kind;
-		lastSubmission = kind;
+		try {
+			await goto(`/dashboard?${query}`, { reset: false });
+		} catch {
+			periodError = 'Unable to update the dashboard. Please try again.';
+		}
+	}
+	let processing = $state(false);
+	let submissionError = $state('');
+	let demoDialog: HTMLDialogElement;
+	let demoOrderNumber = $state('');
+	let demoOrderDate = $state('');
+	let demoCustomer = $state('Demo Office Supplies');
+	let demoAddress = $state('10 Example Street, 10115 Berlin');
+	let demoItems = $state([
+		{ id: 0, product_code: 'DEMO-KB-01', description: 'Demo keyboard', quantity: 2, unit: 'pieces' }
+	]);
+	let nextItemId = 1;
+
+	function openDemo() {
+		demoOrderNumber = `DEMO-${crypto.randomUUID().replaceAll('-', '').slice(0, 12).toUpperCase()}`;
+		demoOrderDate = new Intl.DateTimeFormat('en-CA', {
+			timeZone: 'Europe/Berlin', year: 'numeric', month: '2-digit', day: '2-digit'
+		}).format(new Date());
+		demoCustomer = 'Demo Office Supplies';
+		demoAddress = '10 Example Street, 10115 Berlin';
+		demoItems = [{ id: nextItemId++, product_code: 'DEMO-KB-01', description: 'Demo keyboard', quantity: 2, unit: 'pieces' }];
 		submissionError = '';
 		form = null;
+		demoDialog.showModal();
+	}
 
+	const enhanceDemo: SubmitFunction = ({ cancel }) => {
+		if (processing) { cancel(); return; }
+		processing = true;
+		submissionError = '';
+		form = null;
 		return async ({ result, update }) => {
 			const succeeded = result.type === 'success' && result.data?.success === true;
 			try {
 				if (result.type === 'error') {
-					submissionError = 'Unable to submit the order. Please try again.';
+					submissionError = 'Unable to create the demo order. Please try again.';
 					return;
 				}
-				if (succeeded && kind === 'email') sourceText = '';
-				await update({
-					reset: succeeded && kind === 'pdf',
-					refreshAll: succeeded || (kind !== 'demo' && result.type === 'failure')
-				});
+				if (succeeded) demoDialog.close();
+				await update({ reset: false });
 			} catch {
 				submissionError = succeeded
-					? 'Order saved, but the dashboard could not refresh. Reload the page.'
-					: 'Unable to submit the order. Please try again.';
+					? 'Demo order saved, but the dashboard could not refresh. Reload the page.'
+					: 'Unable to create the demo order. Please try again.';
 			} finally {
-				processing = null;
+				processing = false;
 			}
 		};
 	};
@@ -78,12 +116,12 @@
 </script>
 
 <svelte:head>
-	<title>Dashboard | Automated Orders</title>
+	<title>Admin Dashboard | Automated Orders</title>
 </svelte:head>
 
 {#snippet feedback()}
 	{#if form && 'success' in form && form.success}
-		<div class="notice" class:notice-intake={intakeFeedback} class:notice-review={form.review_reasons.length > 0} role="status">
+		<div class="notice" class:notice-review={form.review_reasons.length > 0} role="status">
 			<p>{form.message}</p>
 			{#if form.review_reasons.length > 0}
 				<ul>
@@ -94,55 +132,62 @@
 			{/if}
 		</div>
 	{:else if form?.message || submissionError}
-		<p class="notice notice-error" class:notice-intake={intakeFeedback} role="alert">{submissionError || form?.message}</p>
+		<p class="notice notice-error" role="alert">{submissionError || form?.message}</p>
 	{/if}
 {/snippet}
 
-<header class="topbar">
-	<div class="topbar-inner">
-		<Brand />
-		<div class="account">
-			{#if data.email}<span>{data.email}</span>{/if}
-			<form method="POST" action="?/signout">
-				<button class="button button--quiet" type="submit">Sign out</button>
-			</form>
-		</div>
-	</div>
-</header>
+<WorkspaceHeader email={data.email} dashboard />
 
 <main class="workspace" aria-labelledby="dashboard-heading">
 	<div class="page-heading">
-		<h1 id="dashboard-heading">Orders dashboard</h1>
-		<div class="page-actions">
-			<form method="POST" action="?/createDemo" use:enhance={enhanceIngestion('demo')} aria-busy={processing === 'demo'}>
-				<button class="button button--quiet" type="submit" disabled={processing !== null}>
-					{processing === 'demo' ? 'Creating demo order...' : 'Create demo order'}
-				</button>
-			</form>
-			<a class="button" href="#submission-heading">Submit an order</a>
+		<div class="heading-with-demo">
+			<h1 id="dashboard-heading">Admin Dashboard</h1>
+			<button class="button button--quiet" type="button" onclick={openDemo} disabled={processing}>
+				Create demo order
+			</button>
+		</div>
+		<div class="period-toolbar" aria-busy={!!navigating.to}>
+			<div class="period-buttons" role="group" aria-label="Dashboard period">
+				{#each periods as period (period.value)}
+					<button type="button" class:active={selectedPeriod === period.value}
+						aria-pressed={selectedPeriod === period.value} disabled={!!navigating.to}
+						onclick={() => {
+							selectedPeriod = period.value;
+							periodError = '';
+							if (period.value !== 'custom') void changePeriod(period.value);
+						}}>{period.label}</button>
+				{/each}
+			</div>
+			<p class="period-caption" role="status">{navigating.to ? 'Updating dashboard…' : `${data.period.label} · Berlin time`}</p>
 		</div>
 	</div>
+	{#if selectedPeriod === 'custom'}
+		<form class="custom-range" onsubmit={(event) => { event.preventDefault(); void changePeriod('custom'); }}>
+			<label>From<input class="field-control" type="date" bind:value={rangeStart} max={rangeEnd || data.period.today} required /></label>
+			<label>To<input class="field-control" type="date" bind:value={rangeEnd} min={rangeStart} max={data.period.today} required /></label>
+			<button class="button" type="submit" disabled={!!navigating.to}>Apply range</button>
+		</form>
+	{/if}
+	{#if periodError}<p class="notice notice-error" role="alert">{periodError}</p>{/if}
 
 	<p class="visually-hidden" role="status">
-		{#if processing === 'demo'}Creating demo order...
-		{:else if processing === 'pdf'}Processing PDF...
-		{:else if processing === 'email'}Processing email...
+		{#if processing}Creating demo order...
 		{/if}
 	</p>
 
-	{#if !intakeFeedback}{@render feedback()}{/if}
+	{@render feedback()}
 
 	{#if data.kpis}
 		{@const kpis = data.kpis}
 		<section class="summary" aria-label="Order metrics">
 			<article class="metric">
-				<h2>Orders submitted today</h2>
-				<p class="metric-number">{countFormatter.format(kpis.orders_today)}</p>
-				<p class="detail">Berlin time</p>
+				<h2>Orders submitted</h2>
+				<p class="metric-number">{countFormatter.format(kpis.total_orders)}</p>
+				<p class="detail">Selected period</p>
 			</article>
 			<article class="metric">
-				<h2>Total orders saved</h2>
-				<p class="metric-number">{countFormatter.format(kpis.total_orders)}</p>
+				<h2>Completed orders</h2>
+				<p class="metric-number">{countFormatter.format(kpis.completed_orders)}</p>
 			</article>
 			<article class="metric" class:review-active={kpis.needs_review > 0}>
 				<h2>Needs review</h2>
@@ -154,7 +199,7 @@
 					<p class="metric-number">{percentFormatter.format(kpis.successful_extractions / kpis.extraction_attempts)}</p>
 					<p class="detail">{countFormatter.format(kpis.successful_extractions)} of {countFormatter.format(kpis.extraction_attempts)} recorded attempts</p>
 				{:else}
-					<p class="detail">No extraction attempts recorded yet.</p>
+					<p class="detail">No extraction attempts in this period.</p>
 				{/if}
 			</article>
 		</section>
@@ -162,8 +207,12 @@
 		<p class="notice" role="status">Order metrics are temporarily unavailable.</p>
 	{/if}
 
-	<div class="overview" class:has-metrics={data.kpis !== null}>
-		<OrderTrend days={data.orderTrend} />
+	<div class="overview">
+		{#if data.orderTrend}
+			<OrderTrend days={data.orderTrend} period={data.period.label} />
+		{:else}
+			<p class="notice" role="status">Order trend is temporarily unavailable.</p>
+		{/if}
 		{#if data.kpis}
 			{@const kpis = data.kpis}
 			<section class="panel operations" aria-labelledby="operations-heading">
@@ -184,8 +233,8 @@
 					</div>
 					<div>
 						<dt>Employees who submitted an order</dt>
-						<dd>{countFormatter.format(kpis.submitting_employees_30d)}</dd>
-						<dd class="detail activity-note">Last 30 days</dd>
+						<dd>{countFormatter.format(kpis.submitting_employees)}</dd>
+						<dd class="detail activity-note">Selected period</dd>
 					</div>
 				</dl>
 				<div class="sources">
@@ -199,7 +248,7 @@
 							<div><dt>PDF</dt><dd>{percentFormatter.format(kpis.pdf_orders / knownSourceOrders)} ({countFormatter.format(kpis.pdf_orders)})</dd></div>
 						</dl>
 					{:else}
-						<p class="detail">No email or PDF sources recorded yet.</p>
+						<p class="detail">No email or PDF orders in this period.</p>
 					{/if}
 					{#if kpis.unknown_source_orders > 0}
 						<p class="detail">Unknown source: {countFormatter.format(kpis.unknown_source_orders)}</p>
@@ -212,7 +261,7 @@
 	<section class="panel orders" aria-labelledby="orders-heading">
 		<h2 id="orders-heading">Orders</h2>
 		{#if data.orders.length === 0}
-			<p class="empty">No orders yet. Submit a document or create a demo order.</p>
+			<p class="empty">No orders yet. Submit an email or PDF on the main page, or create a demo order.</p>
 		{:else}
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard focus enables horizontal table scrolling.) -->
 			<div class="table-container" role="region" aria-labelledby="orders-heading" tabindex="0">
@@ -229,7 +278,11 @@
 					<tbody>
 						{#each data.orders as order (order.id)}
 							<tr>
-								<td class="order-number">{order.order_number?.trim() || 'Not provided'}</td>
+								<td class="order-number">
+									<a class="order-link" href={`/dashboard/orders/${order.id}`} aria-label={`View order ${order.order_number?.trim() || order.id}`}>
+										{order.order_number?.trim() || 'No order number'}
+									</a>
+								</td>
 								<td>{order.customer_name?.trim() || 'Not provided'}</td>
 								<td><span class={`status status--${order.status}`}>{statusLabels[order.status]}</span></td>
 								<td>
@@ -252,99 +305,100 @@
 		{/if}
 	</section>
 
-	<section class="intake" aria-labelledby="submission-heading">
-		<h2 id="submission-heading" tabindex="-1">Submit an order</h2>
-		{#if intakeFeedback}{@render feedback()}{/if}
-		<div class="intake-grid">
-			<form
-				class="panel ingestion-form"
-				method="POST"
-				action="?/ingest"
-				use:enhance={enhanceIngestion('email')}
-				aria-labelledby="email-submission-heading"
-				aria-busy={processing === 'email'}
-			>
-				<h3 id="email-submission-heading">Paste email</h3>
-				<label for="source-text">Email text</label>
-				<p class="detail" id="source-help">Paste a purchase-order email, up to 20,000 characters.</p>
-				<textarea
-					class="field-control"
-					id="source-text"
-					name="source_text"
-					bind:value={sourceText}
-					rows="5"
-					maxlength="20000"
-					required
-					readonly={processing !== null}
-					aria-describedby="source-help"
-				></textarea>
-				<button class="button" type="submit" disabled={processing !== null}>
-					{processing === 'email' ? 'Processing email...' : 'Process order'}
-				</button>
-			</form>
-
-			<form
-				class="panel ingestion-form"
-				method="POST"
-				enctype="multipart/form-data"
-				action="?/ingestPdf"
-				use:enhance={enhanceIngestion('pdf')}
-				aria-labelledby="pdf-submission-heading"
-				aria-busy={processing === 'pdf'}
-			>
-				<h3 id="pdf-submission-heading">Upload PDF</h3>
-				<label for="pdf-file">PDF document</label>
-				<p class="detail" id="pdf-help">Text-based PDFs only. Maximum 5 MiB and 10 pages. Scanned PDFs need OCR.</p>
-				<input
-					class="field-control"
-					id="pdf-file"
-					type="file"
-					name="file"
-					accept=".pdf,application/pdf"
-					required
-					disabled={processing !== null}
-					aria-describedby="pdf-help"
-				/>
-				<button class="button" type="submit" disabled={processing !== null}>
-					{processing === 'pdf' ? 'Processing PDF...' : 'Process PDF'}
-				</button>
-			</form>
-		</div>
-	</section>
 </main>
 
+<dialog
+	bind:this={demoDialog}
+	class="demo-dialog"
+	aria-labelledby="demo-heading"
+	aria-describedby="demo-help"
+	oncancel={(event) => { if (processing) event.preventDefault(); }}
+>
+	<form method="POST" action="?/createDemo" use:enhance={enhanceDemo} aria-busy={processing}>
+		<div class="demo-heading">
+			<h2 id="demo-heading">Try a demo order</h2>
+			<button class="button button--quiet" type="button" aria-label="Close demo order" onclick={() => demoDialog.close()} disabled={processing}>✕</button>
+		</div>
+		<p class="detail" id="demo-help">This example shows the details saved in an order. Change any field or add items, then save it to see it in your dashboard.</p>
+		{#if submissionError || (form && !('success' in form) && form.message)}
+			<p class="notice notice-error" role="alert">{submissionError || form?.message}</p>
+		{/if}
+		<fieldset disabled={processing} class="demo-fields">
+			<legend class="visually-hidden">Demo order details</legend>
+			<div class="demo-grid">
+				<label>Order number<input class="field-control" name="order_number" bind:value={demoOrderNumber} maxlength="500" required /></label>
+				<label>Order date<input class="field-control" type="date" name="order_date" bind:value={demoOrderDate} required /></label>
+			</div>
+			<label>Customer name<input class="field-control" name="customer_name" bind:value={demoCustomer} maxlength="500" required /></label>
+			<label>Customer address<textarea class="field-control" name="customer_address" bind:value={demoAddress} rows="2" maxlength="2000" required></textarea></label>
+			<div class="demo-heading">
+				<h3>Order items</h3>
+				<span class="detail">{demoItems.length} / 50 items</span>
+			</div>
+			{#each demoItems as item, index (item.id)}
+				<fieldset class="demo-item">
+					<legend>Item {index + 1}</legend>
+					<div class="demo-grid">
+						<label>Product code<input class="field-control" name="product_code" bind:value={item.product_code} maxlength="500" required /></label>
+						<label>Description<input class="field-control" name="description" bind:value={item.description} maxlength="500" required /></label>
+						<label>Quantity<input class="field-control" type="number" name="quantity" bind:value={item.quantity} min="0" step="any" oninput={(event) => event.currentTarget.setCustomValidity(Number(event.currentTarget.value) > 0 ? '' : 'Enter a quantity greater than zero.')} required /></label>
+						<label>Unit<input class="field-control" name="unit" bind:value={item.unit} maxlength="500" required /></label>
+					</div>
+					{#if demoItems.length > 1}
+						<button class="remove-item" type="button" aria-label={`Remove item ${index + 1}`} onclick={() => { demoItems = demoItems.filter((entry) => entry.id !== item.id); }}>Remove item</button>
+					{/if}
+				</fieldset>
+			{/each}
+			<button class="button button--quiet add-item" type="button" disabled={demoItems.length >= 50} onclick={() => { demoItems = [...demoItems, { id: nextItemId++, product_code: '', description: '', quantity: 1, unit: 'pieces' }]; }}>Add item</button>
+		</fieldset>
+		<p class="detail">Saving creates a completed demo order using the details above.</p>
+		<div class="demo-actions">
+			<button class="button button--quiet" type="button" onclick={() => demoDialog.close()} disabled={processing}>Cancel</button>
+			<button class="button" type="submit" disabled={processing}>{processing ? 'Saving demo order...' : 'Save demo order'}</button>
+		</div>
+	</form>
+</dialog>
+
 <style>
-	.topbar {
-		border-bottom: 1px solid var(--line);
-		background: var(--paper);
-	}
-
-	.topbar-inner, .workspace {
-		width: min(100% - 2 * clamp(1rem, 3.5vw, 3rem), 76rem);
-		margin-inline: auto;
-	}
-
-	.topbar-inner, .account, .page-heading, .page-actions {
-		display: flex;
-		align-items: center;
-	}
-
-	.topbar-inner { justify-content: space-between; gap: 0.75rem; min-height: 4.25rem; padding-block: 0.625rem; }
-	.account { gap: clamp(0.5rem, 2vw, 1rem); min-width: 0; color: var(--muted); font-size: 0.8125rem; }
-	.account span { min-width: 0; overflow-wrap: anywhere; }
-	.account form, .page-actions form { flex: none; }
+	.demo-dialog { width: min(42rem, calc(100% - 2rem)); max-height: calc(100dvh - 2rem); margin: auto; padding: clamp(1rem, 3vw, 1.75rem); border: 1px solid var(--line); border-radius: var(--radius); background: var(--paper); color: var(--ink); box-shadow: 0 1.5rem 5rem #17262033; }
+	.demo-dialog::backdrop { background: #17262099; }
+	.demo-dialog form, .demo-fields { display: grid; gap: 1rem; }
+	.demo-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+	.demo-heading h2 { font-size: 1.375rem; }
+	.demo-heading h3 { font-size: 1rem; }
+	.demo-fields { min-width: 0; margin: 0; padding: 0; border: 0; }
+	.demo-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.875rem; }
+	.demo-dialog label { display: grid; gap: 0.375rem; min-width: 0; font-size: 0.875rem; font-weight: 600; }
+	.demo-dialog textarea { resize: vertical; }
+	.demo-item { min-width: 0; margin: 0; padding: 0.875rem; border: 1px solid var(--line); border-radius: 0.5rem; }
+	.demo-item legend { padding-inline: 0.25rem; font-size: 0.8125rem; color: var(--muted); }
+	.remove-item { margin-top: 0.75rem; padding: 0.25rem 0; border: 0; background: transparent; color: var(--danger); text-decoration: underline; cursor: pointer; font-size: 0.8125rem; }
+	.add-item { justify-self: start; }
+	.demo-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 0.625rem; padding-top: 0.75rem; border-top: 1px solid var(--line); }
+	.workspace { width: min(100% - 2 * clamp(1rem, 3.5vw, 3rem), 76rem); margin-inline: auto; }
+	.page-heading, .heading-with-demo { display: flex; align-items: center; }
 
 	.workspace { display: grid; gap: 1.25rem; padding-block: clamp(1.5rem, 4vw, 3rem); }
-	.page-heading { justify-content: space-between; align-items: flex-end; gap: 1rem; padding-bottom: 0.3rem; }
+	.page-heading { justify-content: space-between; flex-wrap: wrap; gap: 1rem; padding-bottom: 0.3rem; }
 	h1 { font-size: clamp(1.875rem, 4vw, 2.8rem); line-height: 1.08; letter-spacing: -0.06em; }
 	h2 { font-size: 1.125rem; letter-spacing: -0.02em; }
-	h3 { font-size: 1rem; letter-spacing: -0.015em; }
-	.page-actions { flex-wrap: wrap; gap: 0.625rem; }
+	.heading-with-demo { flex-wrap: wrap; gap: 0.875rem; }
+	.heading-with-demo > button { flex-shrink: 0; }
+	.period-toolbar { display: grid; justify-items: end; gap: 0.375rem; margin-left: auto; }
+	.period-buttons { display: inline-flex; padding: 0.25rem; border: 1px solid var(--line); border-radius: 0.625rem; background: var(--paper); }
+	.period-buttons button { min-height: 2.25rem; padding: 0.375rem 0.75rem; border: 0; border-radius: 0.375rem; background: transparent; color: var(--muted); font: inherit; font-size: 0.8125rem; font-weight: 650; white-space: nowrap; cursor: pointer; }
+	.period-buttons button:hover { background: var(--accent-pale); color: var(--accent-dark); }
+	.period-buttons button.active { background: var(--accent); color: white; }
+	.period-buttons button:disabled { opacity: 0.65; cursor: wait; }
+	.custom-range { display: flex; justify-content: flex-end; align-items: flex-end; flex-wrap: wrap; gap: 0.625rem; }
+	.custom-range label { font-size: 0.8125rem; font-weight: 650; color: var(--muted); }
+	.custom-range label { display: grid; gap: 0.375rem; }
+	.custom-range input { font-size: 0.875rem; }
+	.period-caption { color: var(--muted); font-size: 0.75rem; }
 
-	.summary, .overview, .intake-grid { display: grid; gap: 0.875rem; }
+	.summary, .overview { display: grid; gap: 0.875rem; }
 	.summary { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-	.overview.has-metrics { grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); align-items: stretch; }
-	.intake-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+	.overview { grid-template-columns: minmax(0, 1fr); }
 
 	.metric, .panel {
 		min-width: 0;
@@ -361,12 +415,13 @@
 	.review-active .metric-number { color: var(--warning); }
 	.detail { font-size: 0.8125rem; color: var(--muted); overflow-wrap: anywhere; }
 
-	.operations dl { margin: 0; font-size: 0.875rem; }
+	.operations dl { margin: 0; font-size: 1rem; }
 	.operations dl > div { display: grid; grid-template-columns: minmax(0, 1fr) max-content; column-gap: 0.625rem; }
-	.operations > dl > div { padding-block: 0.625rem; border-bottom: 1px solid var(--line); }
+	.operations > dl > div { padding-block: 0.875rem; border-bottom: 1px solid var(--line); }
 	.operations dt { font-weight: 550; }
 	.operations dd { margin: 0; font-weight: 700; font-variant-numeric: tabular-nums; }
-	.operations .activity-note { grid-column: 1 / -1; margin-top: 0.125rem; font-weight: normal; }
+	.operations .detail { font-size: 0.875rem; }
+	.operations .activity-note { grid-column: 1 / -1; margin-top: 0.25rem; font-weight: normal; }
 	.sources { display: grid; gap: 0.375rem; padding-top: 0.75rem; }
 	.source-track { height: 0.375rem; overflow: hidden; border-radius: 0.375rem; background: #d7e5cd; }
 	.source-track span { display: block; height: 100%; background: var(--accent); }
@@ -381,29 +436,9 @@
 		font-size: 0.875rem;
 	}
 
-	.notice-intake { margin-bottom: 0.75rem; }
 	.notice-review { background: var(--warning-pale); color: var(--warning); }
 	.notice-error { background: var(--danger-pale); color: var(--danger); }
 	.notice ul { margin-block: 0.25rem 0; padding-inline-start: 1.125rem; }
-
-	.intake > h2 { margin: 0 0 0.75rem; }
-	.ingestion-form { display: grid; gap: 0.5rem; justify-items: start; align-content: start; }
-	.ingestion-form h3 { margin-bottom: 0.25rem; }
-	.ingestion-form label { font-size: 0.875rem; font-weight: 650; }
-	.ingestion-form .button { margin-top: 0.25rem; }
-	textarea { resize: vertical; }
-	input[type='file']::file-selector-button {
-		margin-inline-end: 0.625rem;
-		padding: 0.35rem 0.55rem;
-		border: 0;
-		border-radius: 0.375rem;
-		background: var(--accent-pale);
-		color: var(--accent-dark);
-		font: inherit;
-		font-size: 0.8125rem;
-		font-weight: 650;
-		cursor: pointer;
-	}
 
 	.orders { padding: 0; overflow: hidden; }
 	.orders > h2, .empty { padding: 1rem clamp(1rem, 2.2vw, 1.375rem); }
@@ -413,7 +448,12 @@
 	table { width: 100%; min-width: 42rem; border-collapse: collapse; text-align: left; font-size: 0.875rem; }
 	th, td { padding: 0.75rem clamp(1rem, 2.2vw, 1.375rem); vertical-align: middle; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 	th { background: #f0f4ef; color: var(--muted); font-size: 0.75rem; font-weight: 650; }
-	tbody tr:hover { background: #f7faf6; }
+	tbody tr { position: relative; }
+	tbody tr:hover, tbody tr:focus-within { background: #f7faf6; }
+	.order-link { color: var(--accent-dark); text-decoration: underline; text-underline-offset: 0.2em; }
+	.order-link::after { content: ''; position: absolute; inset: 0; }
+	.order-link:focus-visible { outline: none; }
+	.order-link:focus-visible::after { outline: 2px solid var(--accent); outline-offset: -2px; }
 	.order-number { font-weight: 700; }
 	time { white-space: nowrap; }
 	.created { color: var(--muted); font-size: 0.8125rem; }
@@ -422,16 +462,10 @@
 	.status--needs_review { background: var(--warning-pale); color: var(--warning); }
 	.status--failed { background: var(--danger-pale); color: var(--danger); }
 
-	@media (max-width: 57rem) {
-		.overview.has-metrics { grid-template-columns: minmax(0, 1fr); }
-	}
-
 	@media (max-width: 43rem) {
-		.topbar-inner { align-items: flex-start; }
-		.account { flex-wrap: wrap; justify-content: flex-end; }
-		.page-heading { align-items: flex-start; flex-direction: column; }
+		.demo-grid { grid-template-columns: minmax(0, 1fr); }
+		.page-heading { align-items: center; flex-wrap: wrap; }
 		.summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-		.intake-grid { grid-template-columns: minmax(0, 1fr); }
 		table { table-layout: fixed; }
 		th, td { padding-inline: 0.625rem; }
 		th:nth-child(1) { width: 6rem; }

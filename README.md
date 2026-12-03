@@ -33,6 +33,7 @@ In the project's **SQL Editor**, run each migration in order. If you've already 
 2. [Save an order and its items together](supabase/migrations/20261202000200_create_order_with_items.sql)
 3. [Dashboard metrics](supabase/migrations/20261203000100_dashboard_kpis.sql)
 4. [Demo order source](supabase/migrations/20261203000200_allow_demo_order_source.sql)
+5. [Dashboard period aggregates (optional)](supabase/migrations/20261203000300_dashboard_periods.sql). Period filtering also works with the existing tables when this function has not been installed.
 
 Keep public signup and anonymous sign-in disabled. Create a test employee under **Authentication → Users** with an email and password, and confirm the email so the account can sign in. Use a disposable account for the demo.
 
@@ -90,9 +91,9 @@ Keep both terminals running. Open [the frontend](http://localhost:5173) and sign
 
 ## Try the demo
 
-1. Open `/dashboard` and sign in with the confirmed employee account.
-2. Click **Create demo order**. A `DEMO-` order should appear and the total should increase by one after the dashboard refreshes its data.
-3. With a real OpenAI key configured, paste the example below into **Submit email**. The order should be saved as `needs_review` because the address is missing. To test **Upload PDF**, export a similar order as a text-based PDF with a different order number.
+1. Open `/` and sign in with the confirmed employee account. The main page shows **Paste email** and **Upload PDF**.
+2. Click **Admin Dashboard** in the top right, then **Create demo order** beside the title. A `DEMO-` order should appear and the submitted-order total should increase by one if today is in the selected period. Choose **7 days**, **30 days**, **1 year**, or **Custom range** to update the KPIs, activity metrics and graph together. Custom ranges include both dates, support up to 10 years, and use Berlin time. The order list continues to show all saved orders.
+3. Click **Back to main page**. With a real OpenAI key configured, paste the example below into **Paste email**. The order should be saved as `needs_review` because the address is missing. To test **Upload PDF**, export a similar order as a text-based PDF with a different order number.
 4. Sign out and open `/dashboard` again. The app should redirect to the sign-in page.
 
 ```text
@@ -108,6 +109,7 @@ Run the checks from the respective folders:
 | Folder | Command | Coverage |
 | --- | --- | --- |
 | `frontend` | `npm run check` | Svelte and TypeScript diagnostics |
+| `frontend` | `node --test tests/dashboard-period.test.ts` | Period boundaries, leap dates, custom range validation and chart grouping |
 | `backend` (venv active) | `python -B -m unittest discover -s tests -v` | Auth, extraction, PDF reading, ingestion, demo creation and the KPI endpoint. External calls are mocked. |
 
 ## Assumptions and limits
@@ -116,7 +118,7 @@ Run the checks from the respective folders:
 - **One company shares the order list.** An administrator provisions employee accounts. Before serving multiple companies, access would need to be scoped by organization and role.
 - **Completeness uses prototype rules.** A clear order needs a customer name, address, order date and at least one product line with a code, quantity and unit. Incomplete or uncertain orders are saved as `needs_review`. `completed` means the order passed the prototype checks. Staff can see which data is missing when processing finishes. Review editing and ERP submission are future work.
 - **Retries can create duplicates.** The dashboard flags groups with matching customer and order reference. Rejected uploads or extraction failures return a message without creating an order. Add durable job tracking, persistent review details and deduplication before automating intake at scale.
-- **The metrics have distinct inputs.** Today uses the Berlin calendar day, review age starts at order creation, and employee usage counts distinct order submitters over 30 days. The extraction rate measures valid responses over recorded attempts, including valid responses that lead to review. Email/PDF percentages use saved orders with known sources. Older sources are shown as unknown. Demo orders count toward order volume and are excluded from the email/PDF split and extraction rate.
+- **The metrics follow the selected period.** Orders are included by creation time in Berlin; extraction attempts use their own recorded time. The optional report function aggregates matching rows in Postgres. Without it, the backend reads all matching rows in pages and calculates the same metrics, keeping Supabase authentication and row permissions. Longer charts group days by calendar month, or year for ranges over two years. Review and completion counts reflect the current status of orders created in the period; review age starts at creation and is measured now. Duplicate groups count matching references within the period. Employee usage counts distinct submitters within the period. The extraction rate measures valid responses over recorded attempts, including valid responses that lead to review. Email/PDF percentages use saved orders with known sources. Older sources are shown as unknown. Demo orders count toward order volume and are excluded from the email/PDF split and extraction rate.
 
 ## Production outlook
 
