@@ -1,4 +1,5 @@
 import { BACKEND_API_URL } from '$app/env/private';
+import { getOrderTrend } from '#lib/order-trend.ts';
 import { error as pageError, fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 
@@ -171,7 +172,12 @@ export const load: PageServerLoad = async ({ locals, fetch }) => {
 		created_at: order.created_at
 	}));
 
-	return { email: profile.email, orders, kpis: isDashboardKpis(metrics) ? metrics : null };
+	return {
+		email: profile.email,
+		orders,
+		orderTrend: getOrderTrend(orders),
+		kpis: isDashboardKpis(metrics) ? metrics : null
+	};
 };
 
 async function getSubmissionAccessToken(locals: App.Locals): Promise<string | undefined> {
