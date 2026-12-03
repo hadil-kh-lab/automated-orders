@@ -53,7 +53,14 @@ Keep real keys, passwords, and tokens out of committed files. Restart the server
 
 ### Database setup
 
-For a new database, open the same Supabase project's **SQL Editor**, paste the full contents of [supabase/migrations/20261202000100_create_orders.sql](supabase/migrations/20261202000100_create_orders.sql), and run it **once**. It creates `public.orders` and `public.order_items`, their constraints and indexes, and the access grants and row-level security policies.
+For a new database, run these migrations in order in the Supabase SQL Editor. For an existing database, run only the migrations you have yet to apply.
+
+1. [Orders and items](supabase/migrations/20261202000100_create_orders.sql)
+2. [Create orders with their items](supabase/migrations/20261202000200_create_order_with_items.sql)
+3. [Dashboard metrics](supabase/migrations/20261203000100_dashboard_kpis.sql)
+4. [Demo order source](supabase/migrations/20261203000200_allow_demo_order_source.sql)
+
+The metrics migration keeps existing orders. Their sources remain unknown unless they were recorded when submitted.
 
 This is a single-company application: all signed-in employees share read and update access to orders and items. Accounts are created or invited by an administrator; public signup and anonymous sign-in must be disabled in Supabase Auth. The `created_by` field records who submitted the document.
 
@@ -105,10 +112,12 @@ npm run check
 | Route | Behavior |
 | --- | --- |
 | Frontend `/login` | Employee email/password sign-in. |
-| Frontend `/dashboard` | Requires authentication, calls FastAPI `/me` and `/orders`, displays orders, and offers sign-out. |
+| Frontend `/dashboard` | Requires authentication, calls FastAPI `/me`, `/orders` and `/orders/kpis`, displays orders and metrics, and offers sign-out. |
 | FastAPI `GET /health` | Public; returns `{"status": "ok"}`. |
 | FastAPI `GET /me` | Requires `Authorization: Bearer <ACCESS_TOKEN>`; returns only the verified id and email. |
 | FastAPI `GET /orders` | Requires a Bearer token; returns shared order summaries, newest first, or `[]`. |
+| FastAPI `GET /orders/kpis` | Requires a Bearer token and returns KPIs calculated across the shared order history. |
+| FastAPI `POST /orders/demo` | Requires a Bearer token and saves a sample order and item without calling the extractor. |
 
 Opening [FastAPI `/me`](http://127.0.0.1:8000/me) directly in a browser without a Bearer token returns **401 Unauthorized**, which is expected. The frontend login cookie alone does not authenticate a direct FastAPI request.
 
@@ -121,14 +130,16 @@ The manual empty-list dashboard check passed: authenticated `GET /orders` return
 3. Click **Sign out**. Expect a redirect to `/login`.
 4. Open `/dashboard` again while signed out. Expect a redirect to `/login`.
 
-## Future work
+Click **Create demo order** on the dashboard to add a fictional order with a `DEMO-` reference. This refreshes the orders and metrics. Demo orders count toward order volumes and are excluded from the email/PDF split and extraction rate.
 
-- Order creation and processing from pasted email text.
-- LLM extraction and validation of order information.
-- PDF upload and input processing.
-- Dashboard KPI metrics.
+## Dashboard metrics
 
-The LLM provider and deployment approach are still to be selected.
+- Orders submitted today uses the calendar day in Europe/Berlin. Total orders saved includes orders that need review.
+- Review age starts at creation. The overdue count includes orders still marked `needs_review` after more than 24 hours.
+- Employee usage counts distinct order submitters in the last 30 days.
+- Possible duplicates count groups with the same customer and order reference, ignoring case, surrounding whitespace and missing values.
+- The email/PDF split uses saved orders with known sources and reports unknown sources separately.
+- Extraction success is a valid response from the extractor, including results flagged for review or classified as non-orders. Uploads rejected before extraction are excluded. Recording starts with the metrics migration. If logging an attempt fails, the order request still returns its own result.
 
 ## Project references
 

@@ -18,6 +18,33 @@ type IngestionResult = {
 	review_reasons: string[];
 };
 
+const kpiCountFields = [
+	'total_orders', 'orders_today', 'needs_review', 'awaiting_review_over_24_hours',
+	'submitting_employees_30d', 'email_orders', 'pdf_orders', 'unknown_source_orders',
+	'possible_duplicate_groups', 'extraction_attempts', 'successful_extractions'
+] as const;
+
+type DashboardKpis = Record<(typeof kpiCountFields)[number], number> & {
+	oldest_awaiting_review: { order_number: string | null; wait_seconds: number } | null;
+};
+
+function isCount(value: unknown): value is number {
+	return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isDashboardKpis(value: unknown): value is DashboardKpis {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+	const kpis = value as Record<string, unknown>;
+	if (!kpiCountFields.every((field) => isCount(kpis[field]))) return false;
+
+	const oldest = kpis.oldest_awaiting_review;
+	return oldest === null || (
+		!!oldest && typeof oldest === 'object' &&
+		'order_number' in oldest && (oldest.order_number === null || typeof oldest.order_number === 'string') &&
+		'wait_seconds' in oldest && isCount(oldest.wait_seconds)
+	);
+}
+
 const unavailableMessage = 'Dashboard is temporarily unavailable. Please try again later.';
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -61,7 +88,7 @@ function isOrderSummary(value: unknown): value is OrderSummary {
 
 async function fetchBackend(
 	fetch: typeof globalThis.fetch,
-	path: '/me' | '/orders',
+	path: '/me' | '/orders' | '/orders/kpis',
 	accessToken: string
 ): Promise<unknown> {
 	let response: Response | undefined;
@@ -76,15 +103,12 @@ async function fetchBackend(
 		response = undefined;
 	}
 
-	if (!response) {
-		pageError(503, unavailableMessage);
-	}
-
-	if (response.status === 401) {
+	if (response?.status === 401) {
 		redirect(303, '/login');
 	}
 
-	if (!response.ok) {
+	if (!response?.ok) {
+		if (path === '/orders/kpis') return null;
 		pageError(503, unavailableMessage);
 	}
 
@@ -93,10 +117,7 @@ async function fetchBackend(
 	try {
 		payload = await response.json();
 	} catch {
-		payload = undefined;
-	}
-
-	if (payload === undefined) {
+		if (path === '/orders/kpis') return null;
 		pageError(503, unavailableMessage);
 	}
 
@@ -131,7 +152,10 @@ export const load: PageServerLoad = async ({ locals, fetch }) => {
 		pageError(503, unavailableMessage);
 	}
 
-	const orderList = await fetchBackend(fetch, '/orders', accessToken);
+	const [orderList, metrics] = await Promise.all([
+		fetchBackend(fetch, '/orders', accessToken),
+		fetchBackend(fetch, '/orders/kpis', accessToken)
+	]);
 
 	if (!Array.isArray(orderList) || !orderList.every(isOrderSummary)) {
 		pageError(503, unavailableMessage);
@@ -147,8 +171,16 @@ export const load: PageServerLoad = async ({ locals, fetch }) => {
 		created_at: order.created_at
 	}));
 
-	return { email: profile.email, orders };
+	return { email: profile.email, orders, kpis: isDashboardKpis(metrics) ? metrics : null };
 };
+
+async function getSubmissionAccessToken(locals: App.Locals): Promise<string | undefined> {
+	const { data: { user }, error } = await locals.supabase.auth.getUser();
+	if (error || !user) return undefined;
+
+	const { data: { session }, error: sessionError } = await locals.supabase.auth.getSession();
+	return sessionError ? undefined : session?.access_token;
+}
 
 export const actions = {
 	ingest: async ({ request, locals, fetch }) => {
@@ -169,11 +201,7 @@ export const actions = {
 
 		let accessToken: string | undefined;
 		try {
-			const { data: { user }, error } = await locals.supabase.auth.getUser();
-			if (!error && user) {
-				const { data: { session }, error: sessionError } = await locals.supabase.auth.getSession();
-				if (!sessionError) accessToken = session?.access_token;
-			}
+			accessToken = await getSubmissionAccessToken(locals);
 		} catch {
 			return reject(503, 'Sign-in verification is temporarily unavailable. Please try again.');
 		}
@@ -237,11 +265,7 @@ export const actions = {
 
 		let accessToken: string | undefined;
 		try {
-			const { data: { user }, error } = await locals.supabase.auth.getUser();
-			if (!error && user) {
-				const { data: { session }, error: sessionError } = await locals.supabase.auth.getSession();
-				if (!sessionError) accessToken = session?.access_token;
-			}
+			accessToken = await getSubmissionAccessToken(locals);
 		} catch {
 			return reject(503, 'Sign-in verification is temporarily unavailable. Please try again.');
 		}
@@ -299,6 +323,36 @@ export const actions = {
 			action: 'ingestPdf' as const,
 			success: true as const,
 			message: result.status === 'completed' ? 'Order processed and saved from PDF.' : 'Order saved from PDF and needs review.',
+			review_reasons: result.review_reasons
+		};
+	},
+	createDemo: async ({ locals, fetch }) => {
+		const reject = (message: string) => fail(503, { message });
+		const unavailable = 'Unable to create the demo order. Please try again later.';
+		let accessToken: string | undefined;
+		try {
+			accessToken = await getSubmissionAccessToken(locals);
+		} catch {
+			return reject('Sign-in verification is temporarily unavailable. Please try again.');
+		}
+		if (!accessToken) redirect(303, '/login');
+
+		const response = await fetch(`${BACKEND_API_URL}/orders/demo`, {
+			method: 'POST',
+			headers: { Authorization: `Bearer ${accessToken}` },
+			cache: 'no-store',
+			signal: AbortSignal.timeout(25_000)
+		}).catch(() => undefined);
+
+		if (response?.status === 401) redirect(303, '/login');
+		if (response?.status !== 201) return reject(unavailable);
+
+		const result: unknown = await response.json().catch(() => undefined);
+		if (!isIngestionResult(result)) return reject(unavailable);
+
+		return {
+			success: true as const,
+			message: 'Demo order saved.',
 			review_reasons: result.review_reasons
 		};
 	},

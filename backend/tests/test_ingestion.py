@@ -150,13 +150,17 @@ class IngestionTests(unittest.TestCase):
         })
         self.extract.assert_called_once_with(self.source_text)
         self.auth_client.auth.get_user.assert_called_once_with(jwt="test-user-token")
+        self.storage.table.assert_called_once_with("order_extraction_attempts")
+        self.storage.table.return_value.insert.assert_called_once_with(
+            {"succeeded": True}, returning="minimal"
+        )
         self.storage.rpc.assert_called_once()
         self.storage.rpc.return_value.execute.assert_called_once()
         self.assertEqual(self.parameters(), {
             "p_order": {
                 "order_number": None, "customer_name": "Example Company",
                 "customer_address": "12 Example Street, Berlin", "order_date": "2026-12-02",
-                "source_text": self.source_text, "status": "completed",
+                "source_text": self.source_text, "source_type": "email", "status": "completed",
             },
             "p_items": [{
                 "product_code": "KB-001", "description": None,
@@ -239,7 +243,9 @@ class IngestionTests(unittest.TestCase):
         response = self.submit()
         self.assertEqual(response.status_code, 422)
         self.assertEqual(response.json(), {"detail": "The submitted text is not a purchase order."})
-        self.storage_factory.assert_not_called()
+        self.storage.table.return_value.insert.assert_called_once_with(
+            {"succeeded": True}, returning="minimal"
+        )
         self.storage.rpc.assert_not_called()
 
     def test_invalid_request_never_extracts_or_saves(self) -> None:
@@ -278,7 +284,21 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(response.json(), {"detail": "Order extraction is temporarily unavailable"})
         self.assertEqual(stdout.getvalue(), "")
         self.assertEqual(stderr.getvalue(), "")
-        self.storage_factory.assert_not_called()
+        self.storage.table.return_value.insert.assert_called_once_with(
+            {"succeeded": False}, returning="minimal"
+        )
+        self.storage.rpc.assert_not_called()
+
+    def test_missing_attempt_telemetry_does_not_block_saving_order(self) -> None:
+        self.storage.table.return_value.insert.return_value.execute.side_effect = httpx.ReadTimeout(
+            "Private network details"
+        )
+        with self.assertLogs("ingestion") as captured:
+            response = self.submit()
+        self.assertEqual(response.status_code, 201)
+        self.storage.rpc.assert_called_once()
+        self.assertEqual(len(captured.output), 1)
+        self.assertNotIn("Private network details", captured.output[0])
 
     def test_storage_and_network_failures_are_generic(self) -> None:
         errors = [
@@ -336,6 +356,58 @@ class IngestionTests(unittest.TestCase):
         response = self.client.get("/orders", headers=self.headers)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), [summary])
+
+
+    def test_kpis_are_shared_aggregates_and_require_authentication(self) -> None:
+        kpis = {
+            "total_orders": 4,
+            "orders_today": 2,
+            "needs_review": 2,
+            "awaiting_review_over_24_hours": 1,
+            "submitting_employees_30d": 2,
+            "email_orders": 1,
+            "pdf_orders": 2,
+            "unknown_source_orders": 1,
+            "oldest_awaiting_review": {"order_number": "PO-002", "wait_seconds": 172_800},
+            "possible_duplicate_groups": 1,
+            "extraction_attempts": 5,
+            "successful_extractions": 4,
+        }
+        self.assertEqual(self.client.get("/orders/kpis").status_code, 401)
+        self.storage.rpc.assert_not_called()
+
+        self.storage.rpc.return_value.execute.return_value = SimpleNamespace(data=kpis)
+        response = self.client.get("/orders/kpis", headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), kpis)
+        self.storage.rpc.assert_called_once_with("get_order_dashboard_kpis")
+
+    def test_demo_requires_authentication_and_saves_without_extraction(self) -> None:
+        self.assertEqual(self.client.post("/orders/demo").status_code, 401)
+        self.storage.rpc.assert_not_called()
+
+        response = self.client.post("/orders/demo", headers=self.headers)
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json(), {
+            "id": ORDER_ID, "status": "completed", "review_reasons": [],
+        })
+        self.auth_client.auth.get_user.assert_called_once_with(jwt="test-user-token")
+        self.extract.assert_not_called()
+        self.storage.table.assert_not_called()
+        self.storage.rpc.assert_called_once()
+        data = self.parameters()
+        self.assertTrue(data["p_order"]["order_number"].startswith("DEMO-"))
+        self.assertEqual(data["p_order"]["source_type"], "demo")
+        self.assertEqual(data["p_order"]["status"], "completed")
+        self.assertEqual(len(data["p_items"]), 1)
+        self.assertEqual(data["p_items"][0]["quantity"], 2)
+
+    def test_demo_storage_failure_returns_service_unavailable(self) -> None:
+        self.storage.rpc.return_value.execute.side_effect = httpx.ReadTimeout("Private timeout details")
+        response = self.client.post("/orders/demo", headers=self.headers)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json(), {"detail": "Demo order storage is temporarily unavailable"})
+        self.extract.assert_not_called()
 
 
 if __name__ == "__main__":
