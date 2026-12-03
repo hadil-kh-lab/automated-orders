@@ -6,9 +6,12 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
+from datetime import datetime
+from httpx import Client as RealHttpClient
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from supabase import AuthApiError, PostgrestAPIError
+from supabase import ClientOptions, create_client as real_create_client
 from supabase_auth import User
 
 from extraction import ExtractedOrder, ExtractionError
@@ -382,6 +385,202 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(response.json(), kpis)
         self.storage.rpc.assert_called_once_with("get_order_dashboard_kpis")
 
+    def test_dashboard_report_uses_inclusive_calendar_dates_and_requires_authentication(self) -> None:
+        path = "/orders/dashboard?start_date=2020-03-28&end_date=2020-03-30"
+        self.assertEqual(self.client.get(path).status_code, 401)
+        self.storage.rpc.assert_not_called()
+        report = {
+            "kpis": {
+                "total_orders": 4, "completed_orders": 2, "needs_review": 2,
+                "awaiting_review_over_24_hours": 1, "submitting_employees": 2,
+                "email_orders": 1, "pdf_orders": 2, "unknown_source_orders": 0,
+                "oldest_awaiting_review": {"order_number": "PO-002", "wait_seconds": 172800},
+                "possible_duplicate_groups": 1, "extraction_attempts": 5, "successful_extractions": 4,
+            },
+            "order_trend": [
+                {"date": "2020-03-28", "count": 0},
+                {"date": "2020-03-29", "count": 3},
+                {"date": "2020-03-30", "count": 1},
+            ],
+        }
+        self.storage.rpc.return_value.execute.return_value = SimpleNamespace(data=report)
+        response = self.client.get(path, headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), report)
+        self.storage.rpc.assert_called_once_with("get_order_dashboard_report", {
+            "p_start_date": "2020-03-28", "p_end_date": "2020-03-30",
+        })
+
+    def test_dashboard_report_without_migration_filters_and_paginates_existing_tables(self) -> None:
+        rows = [
+            {"id": ORDER_ID, "created_by": USER_ID, "customer_name": " Example Company ",
+             "order_number": " PO-1 ", "status": "needs_review", "source_type": "email",
+             "created_at": "2020-03-27T23:00:00Z"},
+            {"id": "33333333-3333-4333-8333-333333333333", "created_by": USER_ID,
+             "customer_name": "example company", "order_number": "po-1", "status": "completed",
+             "source_type": "demo", "created_at": "2020-03-28T23:00:00Z"},
+            {"id": "44444444-4444-4444-8444-444444444444", "created_by": ORDER_ID,
+             "customer_name": "Second customer", "order_number": "PO-2", "status": "completed",
+             "source_type": "pdf", "created_at": "2020-03-29T01:30:00Z"},
+            {"id": "55555555-5555-4555-8555-555555555555",
+             "created_by": "33333333-3333-4333-8333-333333333333", "customer_name": None,
+             "order_number": None, "status": "failed", "source_type": None,
+             "created_at": "2020-03-30T21:59:59Z"},
+        ]
+        outside = [
+            {**rows[0], "created_at": "2020-03-27T22:59:59Z"},
+            {**rows[0], "created_at": "2020-03-30T22:00:00Z"},
+        ]
+        attempts = [
+            {"created_at": "2020-03-27T23:00:00Z", "succeeded": True},
+            {"created_at": "2020-03-29T01:30:00Z", "succeeded": False},
+            {"created_at": "2020-03-30T21:59:59Z", "succeeded": True},
+        ]
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            self.assertEqual(request.headers["Authorization"], "Bearer test-user-token")
+            if request.url.path.endswith("/rpc/get_order_dashboard_report"):
+                return httpx.Response(404, json={"code": "PGRST202", "message": "Function missing"})
+            self.assertEqual(request.url.params.get_list("created_at")[:2], [
+                "gte.2020-03-27T23:00:00+00:00", "lt.2020-03-30T22:00:00+00:00",
+            ])
+            self.assertEqual(request.url.params["order"], "created_at.asc,id.asc")
+            source = rows + outside if request.url.path.endswith("/orders") else attempts
+            start = datetime.fromisoformat("2020-03-27T23:00:00+00:00")
+            end = datetime.fromisoformat("2020-03-30T22:00:00+00:00")
+            matching = [row for row in source if start <= datetime.fromisoformat(row["created_at"]) < end]
+            offset = int(request.url.params["offset"])
+            # Simulate a database row cap smaller than the requested page size.
+            return httpx.Response(200, json=matching[offset:offset + 2])
+
+        with RealHttpClient(transport=httpx.MockTransport(respond)) as http_client:
+            client = real_create_client(TEST_SETTINGS.supabase_url, TEST_SETTINGS.supabase_publishable_key,
+                options=ClientOptions(httpx_client=http_client, headers=self.headers,
+                                      persist_session=False, auto_refresh_token=False))
+            orders.create_client.return_value = client
+            response = self.client.get(
+                "/orders/dashboard?start_date=2020-03-28&end_date=2020-03-30", headers=self.headers,
+            )
+        self.assertEqual(response.status_code, 200)
+        report = response.json()
+        self.assertEqual(report["order_trend"], [
+            {"date": "2020-03-28", "count": 1}, {"date": "2020-03-29", "count": 2},
+            {"date": "2020-03-30", "count": 1},
+        ])
+        for field, expected in {
+            "total_orders": 4, "completed_orders": 2, "needs_review": 1,
+            "awaiting_review_over_24_hours": 1, "submitting_employees": 3,
+            "email_orders": 1, "pdf_orders": 1, "unknown_source_orders": 1,
+            "possible_duplicate_groups": 1, "extraction_attempts": 3, "successful_extractions": 2,
+        }.items():
+            self.assertEqual(report["kpis"][field], expected, field)
+        self.assertEqual(report["kpis"]["oldest_awaiting_review"]["order_number"], " PO-1 ")
+        self.assertEqual(len(requests), 7)  # RPC + three pages per table, including empty final pages.
+
+    def test_dashboard_report_without_migration_returns_zero_metrics_for_empty_period(self) -> None:
+        self.storage.rpc.return_value.execute.side_effect = PostgrestAPIError({
+            "code": "PGRST202", "message": "Function missing",
+        })
+        query = self.storage.table.return_value.select.return_value
+        query.gte.return_value.lt.return_value.lte.return_value.order.return_value.order.return_value.range.return_value.execute.return_value = SimpleNamespace(data=[])
+        response = self.client.get(
+            "/orders/dashboard?start_date=2020-01-01&end_date=2020-01-01", headers=self.headers,
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["order_trend"], [{"date": "2020-01-01", "count": 0}])
+        self.assertEqual(response.json()["kpis"]["total_orders"], 0)
+        self.assertEqual(response.json()["kpis"]["extraction_attempts"], 0)
+        self.assertIsNone(response.json()["kpis"]["oldest_awaiting_review"])
+
+    def test_dashboard_report_rejects_invalid_ranges_before_querying_storage(self) -> None:
+        for query in (
+            "start_date=2020-02-30&end_date=2020-03-01",
+            "start_date=2020-03-02&end_date=2020-03-01",
+            "start_date=2020-03-01&end_date=9999-12-31",
+            "start_date=2000-01-01&end_date=2020-03-01",
+            "start_date=2020-03-01",
+        ):
+            with self.subTest(query=query):
+                response = self.client.get(f"/orders/dashboard?{query}", headers=self.headers)
+                self.assertEqual(response.status_code, 422)
+        self.storage.rpc.assert_not_called()
+
+    def test_dashboard_report_storage_failures_do_not_expose_details(self) -> None:
+        self.storage.rpc.return_value.execute.side_effect = httpx.ReadTimeout("Private database details")
+        response = self.client.get(
+            "/orders/dashboard?start_date=2020-01-01&end_date=2020-01-01", headers=self.headers,
+        )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json(), {"detail": "Dashboard metrics are temporarily unavailable"})
+
+    def order_details(self) -> dict:
+        return {
+            "id": ORDER_ID, "created_by": USER_ID, "order_number": "PO-123",
+            "customer_name": "Example Company", "customer_address": "12 Example Street, Berlin",
+            "order_date": "2026-12-02", "status": "needs_review",
+            "created_at": "2026-12-02T10:00:00Z", "source_type": "email",
+            "source_text": "Original purchase order", "items": [
+                {"id": "33333333-3333-4333-8333-333333333333", "line_number": 2,
+                 "product_code": None, "description": "Mouse", "quantity": None, "unit": None},
+                {"id": "44444444-4444-4444-8444-444444444444", "line_number": 1,
+                 "product_code": "KB-001", "description": "Keyboard", "quantity": 2.5, "unit": "pieces"},
+            ],
+        }
+
+    def test_order_details_require_authentication(self) -> None:
+        response = self.client.get(f"/orders/{ORDER_ID}")
+        self.assertEqual(response.status_code, 401)
+        self.storage.table.assert_not_called()
+
+    def test_order_details_return_selected_order_and_sorted_items(self) -> None:
+        details = self.order_details()
+        query = self.storage.table.return_value.select.return_value
+        query.eq.return_value.limit.return_value.execute.return_value = SimpleNamespace(data=[details])
+        response = self.client.get(f"/orders/{ORDER_ID}", headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {**details, "items": list(reversed(details["items"]))})
+        self.storage.table.assert_called_once_with("orders")
+        query.eq.assert_called_once_with("id", ORDER_ID)
+        query.eq.return_value.limit.assert_called_once_with(1)
+        options = orders.create_client.call_args.kwargs["options"]
+        self.assertEqual(options.headers["Authorization"], "Bearer test-user-token")
+
+    def test_order_details_allow_missing_fields_and_no_items(self) -> None:
+        details = {**self.order_details(), "customer_address": None, "source_type": None,
+                   "source_text": None, "items": []}
+        query = self.storage.table.return_value.select.return_value
+        query.eq.return_value.limit.return_value.execute.return_value = SimpleNamespace(data=[details])
+        response = self.client.get(f"/orders/{ORDER_ID}", headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), details)
+
+    def test_order_details_missing_order_returns_404(self) -> None:
+        query = self.storage.table.return_value.select.return_value
+        query.eq.return_value.limit.return_value.execute.return_value = SimpleNamespace(data=[])
+        response = self.client.get(f"/orders/{ORDER_ID}", headers=self.headers)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json(), {"detail": "Order not found"})
+
+    def test_order_details_invalid_id_does_not_query_storage(self) -> None:
+        response = self.client.get("/orders/not-a-uuid", headers=self.headers)
+        self.assertEqual(response.status_code, 422)
+        self.storage.table.assert_not_called()
+
+    def test_order_details_storage_failure_is_safe(self) -> None:
+        query = self.storage.table.return_value.select.return_value
+        query.eq.return_value.limit.return_value.execute.side_effect = httpx.ReadTimeout("Private details")
+        response = self.client.get(f"/orders/{ORDER_ID}", headers=self.headers)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json(), {"detail": "Order details are temporarily unavailable"})
+
+    def test_order_details_invalid_payload_is_unavailable(self) -> None:
+        query = self.storage.table.return_value.select.return_value
+        query.eq.return_value.limit.return_value.execute.return_value = SimpleNamespace(data=[{"id": ORDER_ID}])
+        response = self.client.get(f"/orders/{ORDER_ID}", headers=self.headers)
+        self.assertEqual(response.status_code, 503)
+
     def test_demo_requires_authentication_and_saves_without_extraction(self) -> None:
         self.assertEqual(self.client.post("/orders/demo").status_code, 401)
         self.storage.rpc.assert_not_called()
@@ -407,6 +606,49 @@ class IngestionTests(unittest.TestCase):
         response = self.client.post("/orders/demo", headers=self.headers)
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.json(), {"detail": "Demo order storage is temporarily unavailable"})
+        self.extract.assert_not_called()
+
+    def test_demo_saves_manual_edits_and_items_without_extraction(self) -> None:
+        draft = {
+            "order_number": "  DEMO-EDITED  ",
+            "customer_name": "My Office",
+            "customer_address": "25 New Street, Berlin",
+            "order_date": "2026-12-03",
+            "items": [
+                {"product_code": "KB-02", "description": "Wireless keyboard", "quantity": 3, "unit": "pieces"},
+                {"product_code": "CB-01", "description": "Cable", "quantity": 1.5, "unit": "metres"},
+            ],
+        }
+        response = self.client.post("/orders/demo", headers=self.headers, json=draft)
+        self.assertEqual(response.status_code, 201)
+        data = self.parameters()
+        for field in ("order_number", "customer_name", "customer_address", "order_date"):
+            self.assertEqual(data["p_order"][field], draft[field].strip())
+        self.assertEqual(data["p_items"], draft["items"])
+        self.assertIn("KB-02 | Wireless keyboard | 3 pieces", data["p_order"]["source_text"])
+        self.assertIn("CB-01 | Cable | 1.5 metres", data["p_order"]["source_text"])
+        self.assertEqual(data["p_order"]["source_type"], "demo")
+        self.assertEqual(data["p_order"]["status"], "completed")
+        self.extract.assert_not_called()
+
+    def test_invalid_demo_edits_are_not_saved(self) -> None:
+        draft = {
+            "order_number": "DEMO-TEST", "customer_name": "Demo Office",
+            "customer_address": "10 Example Street", "order_date": "2026-12-03",
+            "items": [{"product_code": "KB-01", "description": "Keyboard", "quantity": 2, "unit": "pieces"}],
+        }
+        invalid_edits = [
+            {"customer_name": "  "}, {"customer_address": "  "},
+            {"order_date": "2026-02-30"}, {"items": []},
+            {"items": draft["items"] * 51},
+            *({"items": [{**draft["items"][0], "quantity": quantity}]} for quantity in (0, -2, "NaN", "Infinity")),
+            {"items": [{**draft["items"][0], "product_code": "  "}]},
+        ]
+        for edit in invalid_edits:
+            with self.subTest(edit=edit):
+                response = self.client.post("/orders/demo", headers=self.headers, json={**draft, **edit})
+                self.assertEqual(response.status_code, 422)
+        self.storage.rpc.assert_not_called()
         self.extract.assert_not_called()
 
 

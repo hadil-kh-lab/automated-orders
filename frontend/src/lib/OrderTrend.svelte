@@ -1,36 +1,43 @@
 <script lang="ts">
-	let { days }: { days: { date: string; count: number }[] } = $props();
+	import { getTrendBuckets, type TrendDay } from '#lib/order-trend.ts';
+	let { days, period }: { days: TrendDay[]; period: string } = $props();
+	const trend = $derived(getTrendBuckets(days));
+	const buckets = $derived(trend.buckets);
 
-	const weekday = new Intl.DateTimeFormat('en-GB', { weekday: 'short', timeZone: 'UTC' });
 	const longDate = new Intl.DateTimeFormat('en-GB', {
 		weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC'
 	});
 	const countFormatter = new Intl.NumberFormat('en-GB');
-	const step = $derived(Math.max(1, Math.ceil(Math.max(0, ...days.map(({ count }) => count)) / 4)));
+	const step = $derived(Math.max(1, Math.ceil(Math.max(0, ...buckets.map(({ count }) => count)) / 4)));
 	const ticks = $derived([4, 3, 2, 1, 0].map((tick) => tick * step));
+	const labelInterval = $derived(Math.max(1, Math.ceil(buckets.length / 8)));
+	function dateLabel(bucket: (typeof buckets)[number]): string {
+		const start = longDate.format(new Date(bucket.date));
+		return bucket.date === bucket.end ? start : `${start} – ${longDate.format(new Date(bucket.end))}`;
+	}
 </script>
 
 <figure aria-labelledby="trend-heading" aria-describedby="trend-period">
 	<figcaption>
 		<h2 id="trend-heading">Orders over time</h2>
-		<p id="trend-period">Last 7 days, Berlin time · based on the orders in this dashboard</p>
+		<p id="trend-period">{period}, Berlin time · orders per {trend.unit}</p>
 	</figcaption>
 
-	<div class="chart" aria-hidden="true">
+	<div class="chart" style:--columns={buckets.length} aria-hidden="true">
 		<div class="axis">
 			{#each ticks as tick (tick)}
 				<span>{countFormatter.format(tick)}</span>
 			{/each}
 		</div>
 		<div class="plot">
-			{#each days as day, index (day.date)}
-				<div class="column" title={longDate.format(new Date(day.date))}>
+			{#each buckets as day, index (day.date)}
+				<div class="column" title={`${dateLabel(day)}: ${countFormatter.format(day.count)} orders`}>
 					<span
 						class="bar"
-						class:today={index === days.length - 1}
+						class:today={index === buckets.length - 1}
 						style:--bar-height={`${day.count / (4 * step) * 100}%`}
 					>
-						{#if day.count > 0}
+						{#if day.count > 0 && buckets.length <= 14}
 							<strong>{countFormatter.format(day.count)}</strong>
 						{/if}
 					</span>
@@ -38,19 +45,21 @@
 			{/each}
 		</div>
 		<div class="weekdays">
-			{#each days as day, index (day.date)}
-				<span class:today-label={index === days.length - 1}>{weekday.format(new Date(day.date))}</span>
+			{#each buckets as day, index (day.date)}
+				<span class:today-label={index === buckets.length - 1}>
+					{#if index % labelInterval === 0 || index === buckets.length - 1}{day.label}{/if}
+				</span>
 			{/each}
 		</div>
 	</div>
 
 	<table class="visually-hidden">
-		<caption>Orders by day for the last seven days</caption>
+		<caption>Orders per {trend.unit}: {period}, Berlin time</caption>
 		<thead><tr><th scope="col">Date</th><th scope="col">Orders</th></tr></thead>
 		<tbody>
-			{#each days as day (day.date)}
+			{#each buckets as day (day.date)}
 				<tr>
-					<th scope="row"><time datetime={day.date}>{longDate.format(new Date(day.date))}</time></th>
+					<th scope="row">{dateLabel(day)}</th>
 					<td>{countFormatter.format(day.count)}</td>
 				</tr>
 			{/each}
@@ -92,7 +101,7 @@
 
 	.plot, .weekdays {
 		display: grid;
-		grid-template-columns: repeat(7, minmax(0, 1fr));
+		grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
 		text-align: center;
 	}
 
@@ -128,6 +137,7 @@
 		white-space: nowrap;
 	}
 
-	.weekdays { grid-column: 2; color: var(--muted); font-size: 0.75rem; }
+	.weekdays { grid-column: 2; color: var(--muted); font-size: 0.6875rem; }
+	.weekdays span { position: relative; min-width: 0; }
 	.today-label { color: var(--accent-dark); font-weight: 750; }
 </style>

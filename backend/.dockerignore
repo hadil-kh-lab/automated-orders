@@ -1,0 +1,23 @@
+# Local configuration and secrets
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Virtual environments and Python caches
+.venv/
+venv/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local logs
+**/*.log
+**/*.log.*
+**/logs/
+
+# Development-only files
+tests/
+check_*.py
