@@ -5,10 +5,11 @@
 
 	let { data, form }: PageProps = $props();
 	let sourceText = $state(untrack(() => form && 'source_text' in form ? form.source_text : ''));
-	let processing = $state<'email' | 'pdf' | null>(null);
+	type SubmissionKind = 'email' | 'pdf' | 'demo';
+	let processing = $state<SubmissionKind | null>(null);
 	let submissionError = $state('');
 
-	const enhanceIngestion = (kind: 'email' | 'pdf'): SubmitFunction => ({ cancel }) => {
+	const enhanceIngestion = (kind: SubmissionKind): SubmitFunction => ({ cancel }) => {
 		if (processing) {
 			cancel();
 			return;
@@ -25,7 +26,10 @@
 					return;
 				}
 				if (succeeded && kind === 'email') sourceText = '';
-				await update({ reset: succeeded && kind === 'pdf', refreshAll: succeeded });
+				await update({
+					reset: succeeded && kind === 'pdf',
+					refreshAll: succeeded || (kind !== 'demo' && result.type === 'failure')
+				});
 			} catch {
 				submissionError = succeeded
 					? 'Order saved, but the dashboard could not refresh. Reload the page.'
@@ -35,6 +39,21 @@
 			}
 		};
 	};
+
+	const countFormatter = new Intl.NumberFormat('en-GB');
+	const percentFormatter = new Intl.NumberFormat('en-GB', {
+		style: 'percent',
+		maximumFractionDigits: 1
+	});
+	const knownSourceOrders = $derived((data.kpis?.email_orders ?? 0) + (data.kpis?.pdf_orders ?? 0));
+
+	function formatWait(seconds: number): string {
+		if (seconds < 60) return 'less than a minute';
+		const unit = seconds >= 86_400 ? 'day' : seconds >= 3_600 ? 'hour' : 'minute';
+		const secondsPerUnit = { day: 86_400, hour: 3_600, minute: 60 };
+		return new Intl.NumberFormat('en-GB', { style: 'unit', unit, unitDisplay: 'long' })
+			.format(Math.floor(seconds / secondsPerUnit[unit]));
+	}
 
 	const dateTimeFormatter = new Intl.DateTimeFormat('en-GB', {
 		dateStyle: 'medium',
@@ -69,6 +88,73 @@
 		<form method="POST" action="?/signout">
 			<button type="submit">Sign out</button>
 		</form>
+
+		<h2 id="kpi-heading">Order metrics</h2>
+		{#if data.kpis}
+			{@const kpis = data.kpis}
+			<div class="kpi-grid" role="group" aria-labelledby="kpi-heading">
+				<article class="kpi">
+					<h3>Orders submitted today</h3>
+					<p class="kpi-value">{countFormatter.format(kpis.orders_today)}</p>
+					<p class="kpi-detail">Berlin time</p>
+				</article>
+				<article class="kpi">
+					<h3>Needs review</h3>
+					<p class="kpi-value">{countFormatter.format(kpis.needs_review)}</p>
+				</article>
+				<article class="kpi">
+					<h3>Awaiting review over 24 hours</h3>
+					<p class="kpi-value">{countFormatter.format(kpis.awaiting_review_over_24_hours)}</p>
+					{#if kpis.oldest_awaiting_review}
+						{@const oldest = kpis.oldest_awaiting_review}
+						<p class="kpi-detail">Oldest: {oldest.order_number?.trim() || 'No order number'} · waiting {formatWait(oldest.wait_seconds)}</p>
+					{:else}
+						<p class="kpi-detail">No orders awaiting review</p>
+					{/if}
+				</article>
+				<article class="kpi">
+					<h3>Possible duplicate orders</h3>
+					<p class="kpi-value">{countFormatter.format(kpis.possible_duplicate_groups)}</p>
+					<p class="kpi-detail">Groups with the same customer and order number</p>
+				</article>
+				<article class="kpi">
+					<h3>Total orders saved</h3>
+					<p class="kpi-value">{countFormatter.format(kpis.total_orders)}</p>
+				</article>
+				<article class="kpi">
+					<h3>Employees who submitted an order</h3>
+					<p class="kpi-value">{countFormatter.format(kpis.submitting_employees_30d)}</p>
+					<p class="kpi-detail">Last 30 days</p>
+				</article>
+				<article class="kpi">
+					<h3>Successful extraction rate</h3>
+					{#if kpis.extraction_attempts > 0}
+						<p class="kpi-value">{percentFormatter.format(kpis.successful_extractions / kpis.extraction_attempts)}</p>
+						<p class="kpi-detail">{countFormatter.format(kpis.successful_extractions)} of {countFormatter.format(kpis.extraction_attempts)} recorded attempts</p>
+					{:else}
+						<p class="kpi-detail">No extraction attempts recorded yet</p>
+					{/if}
+				</article>
+				<article class="kpi">
+					<h3>Email vs. PDF</h3>
+					{#if knownSourceOrders > 0}
+						<dl class="kpi-sources">
+							<dt>Email</dt>
+							<dd>{percentFormatter.format(kpis.email_orders / knownSourceOrders)} ({countFormatter.format(kpis.email_orders)})</dd>
+							<dt>PDF</dt>
+							<dd>{percentFormatter.format(kpis.pdf_orders / knownSourceOrders)} ({countFormatter.format(kpis.pdf_orders)})</dd>
+						</dl>
+					{:else}
+						<p class="kpi-detail">No order sources recorded yet</p>
+					{/if}
+					{#if kpis.unknown_source_orders > 0}
+						<p class="kpi-detail">Unknown source: {countFormatter.format(kpis.unknown_source_orders)}</p>
+					{/if}
+				</article>
+			</div>
+		{:else}
+			<p>Order metrics are temporarily unavailable.</p>
+		{/if}
 
 		<h2 id="submission-heading">Submit email</h2>
 		<form
@@ -121,8 +207,13 @@
 				{processing === 'pdf' ? 'Processing...' : 'Process PDF'}
 			</button>
 		</form>
+		<form method="POST" action="?/createDemo" use:enhance={enhanceIngestion('demo')} aria-busy={processing === 'demo'}>
+			<button type="submit" disabled={processing !== null}>
+				{processing === 'demo' ? 'Creating demo order...' : 'Create demo order'}
+			</button>
+		</form>
 		{#if processing}
-			<p class="feedback" role="status">{processing === 'pdf' ? 'Processing PDF...' : 'Processing email...'}</p>
+			<p class="feedback" role="status">{processing === 'demo' ? 'Creating demo order...' : processing === 'pdf' ? 'Processing PDF...' : 'Processing email...'}</p>
 		{/if}
 		{#if submissionError}
 			<p role="alert">{submissionError}</p>
@@ -214,6 +305,49 @@
 	h2 {
 		margin: 2rem 0 1rem;
 		font-size: 1.5rem;
+	}
+
+	.kpi-grid {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+		gap: 0.75rem;
+	}
+
+	.kpi {
+		padding: 1rem;
+		border: 1px solid #d1d5db;
+		border-radius: 0.375rem;
+		background: #f9fafb;
+	}
+
+	.kpi h3 {
+		margin: 0 0 0.375rem;
+		font-size: 0.875rem;
+		font-weight: 600;
+	}
+
+	.kpi-value {
+		font-size: 1.75rem;
+		font-weight: 700;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.kpi-detail {
+		color: #4b5563;
+		font-size: 0.875rem;
+	}
+
+	.kpi-sources {
+		display: grid;
+		grid-template-columns: auto 1fr;
+		gap: 0.25rem 0.75rem;
+		margin: 0 0 0.25rem;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.kpi-sources dd {
+		margin: 0;
+		font-weight: 600;
 	}
 
 	.table-container {

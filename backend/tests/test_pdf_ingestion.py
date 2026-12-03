@@ -132,7 +132,7 @@ class PdfIngestionTests(unittest.TestCase):
         self.assertEqual(response.json(), {"id": ORDER_ID, "status": "completed", "review_reasons": []})
         self.auth_client.auth.get_user.assert_called_once_with(jwt=self.token)
         self.extract.assert_called_once_with(b"mock PDF")
-        self.ingest.assert_called_once_with("Extracted order text", self.token)
+        self.ingest.assert_called_once_with("Extracted order text", self.token, source_type="pdf")
         self.assertEqual(len(self.closed_uploads), 1)
         self.assertTrue(self.closed_uploads[0][1])
         self.assertNotIn(self.token, response.text)
@@ -144,7 +144,7 @@ class PdfIngestionTests(unittest.TestCase):
                 asyncio.get_running_loop()
             return "Order text"
 
-        def ingest_in_worker(*args):
+        def ingest_in_worker(*args, **kwargs):
             verify_worker()
             return self.result
 
